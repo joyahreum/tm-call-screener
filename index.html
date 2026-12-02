@@ -158,6 +158,8 @@
   .sheet-tab.active { color:#2f6fed; border-bottom-color:#2f6fed; }
   .sheet-tab.active .cnt { background:#e5eeff; color:#2f6fed; }
   .sheet-tab.all { margin-left:auto; font-weight:500; font-size:13px; }
+  tr.row-d1 td { background:#fff4e5; }
+  tr.row-d1 td:first-child span { background:#f59e0b !important; color:#fff !important; font-weight:700; }
 </style>
 </head>
 <body>
@@ -330,6 +332,7 @@ const SHEET_NAMES = ['개인', '법인'];
     let sheetFilter = '개인';
     let hasMatched = false;
     let skippedTabs = [];
+    let d1Index = {}; // 'YYYY-MM-DD' -> Map(사업자번호 -> record)
     let currentSettings = loadSettings();
 document.getElementById('sheetIdInput').value = currentSettings.sheetId;
     document.getElementById('sheetIdInput2').value = currentSettings.sheetId2 || '';
@@ -486,7 +489,11 @@ function gvizTableToRows(table) {
 // sheet: 유저아이디,대표자명,상호명,사업자번호,연락처,상품명,주문번호,주문일,만료일,TM진행일자,동의여부,발급)
 // and simply keep rows whose 사업자번호 looks like a real 10-digit business number —
 // that alone naturally filters out the header/blank rows without any text matching.
-const TM_COLUMNS = ['유저아이디', '대표자명', '상호명', '사업자번호', '연락처', '상품명', '주문번호', '주문일', '만료일', 'TM진행일자', '동의여부', '발급'];
+const TM_COLUMNS = ['유저아이디', '대표자명', '상호명', '사업자번호', '연락처', '상품명', '주문번호', '주문일', '만료일', 'TM진행일자', '동의여부', '발급', '재연락일'];
+// 법인 시트 전용: D-1 재연락 대상 (당일 탭 + 누적 탭)
+const D1_TAB = 'D-1 재연락';
+const D1_LOG_TAB = 'D-1 재연락 누적';
+const D1_LABEL = 'D-1 재연락';
 
 function gvizRowsToTMRecords(rows) {
   return rows.map(r => {
@@ -533,6 +540,35 @@ async function loadTM() {
         all.forEach(rec => seen.add(rec['사업자번호']));
         }
         if (dupCount) console.log('두 시트 간 중복 사업자번호 제외:', dupCount);
+        // 법인 D-1 재연락: 당일 탭(재연락일 기준) + 누적 탭(지난 날짜)
+        d1Index = {};
+        if (multi && sheetIds[1]) {
+          const corpByBiz = new Map();
+          all.filter(x => x['_구분'] === '법인').forEach(x => { if (!corpByBiz.has(x['사업자번호'])) corpByBiz.set(x['사업자번호'], x); });
+          const addD1 = (iso, rec) => {
+            if (!iso || !rec) return;
+            (d1Index[iso] = d1Index[iso] || new Map());
+            if (!d1Index[iso].has(rec['사업자번호'])) d1Index[iso].set(rec['사업자번호'], rec);
+          };
+          let d1Count = 0, logCount = 0;
+          try {
+            const d1Rows = gvizRowsToTMRecords(gvizTableToRows(await fetchTabJSONP(sheetIds[1], D1_TAB)));
+            d1Rows.forEach(x => { addD1(extractISODate(x['재연락일']), corpByBiz.get(x['사업자번호']) || x); d1Count++; });
+          } catch (e) { console.warn('D-1 재연락 탭 로드 실패', e); }
+          try {
+            const logRows = gvizTableToRows(await fetchTabJSONP(sheetIds[1], D1_LOG_TAB));
+            logRows.forEach(row => {
+              const biz = String(row[6] != null ? row[6] : '').trim();
+              if (!/^\d{9,11}$/.test(biz)) return;
+              const cell = i => String(row[i] != null ? row[i] : '').trim();
+              // 원본 탭에서 행을 숨겨둔 경우 대비: 누적 탭 정보로 대상 레코드를 만든다
+              const rec = corpByBiz.get(biz) || { '사업자번호': biz, '상호명': cell(4), '대표자명': cell(5), '연락처': cell(7), '상품명': cell(1), '만료일': cell(8), 'TM진행일자': cell(9), '재연락일': cell(0), '_구분': '법인' };
+              addD1(extractISODate(cell(0)), rec);
+              logCount++;
+            });
+          } catch (e) { console.warn('D-1 재연락 누적 탭 로드 실패', e); }
+          tabNotes.push('법인 D-1(당일):' + d1Count, '법인 D-1(누적):' + logCount);
+        }
     console.log('TM tabs loaded ->', tabNotes.join(', '));
     tmRecords = all;
     if (!tmRecords.length) {
@@ -733,7 +769,8 @@ document.getElementById('matchBtn').addEventListener('click', () => {
 
   const selectedDate = document.getElementById('dateInput').value;
   const seenToday = new Set();
-      const todaysAll = tmRecords.filter(r => extractISODate(r['TM진행일자']) === selectedDate).filter(r => {
+      const d1Today = multiSheet && d1Index[selectedDate] ? [...d1Index[selectedDate].values()].map(x => Object.assign({}, x, { '_시트': D1_LABEL })) : [];
+      const todaysAll = tmRecords.filter(r => extractISODate(r['TM진행일자']) === selectedDate).concat(d1Today).filter(r => {
         const k = (r['_구분'] || '') + '|' + r['사업자번호'];
         if (seenToday.has(k)) return false;
         seenToday.add(k); return true;
@@ -865,6 +902,15 @@ document.querySelectorAll('#sheetTabs .sheet-tab').forEach(t => t.addEventListen
       document.querySelectorAll('#sheetTabs .sheet-tab').forEach(x => x.classList.toggle('active', x === t));
       if (hasMatched) document.getElementById('matchBtn').click();
     }));
+
+    // 법인 D-1재연락 행 색 구분
+    function markD1Rows() {
+      document.querySelectorAll('tbody tr').forEach(tr => {
+        const td = tr.cells && tr.cells[0];
+        tr.classList.toggle('row-d1', !!td && td.textContent.trim() === D1_LABEL);
+      });
+    }
+    new MutationObserver(markD1Rows).observe(document.body, { childList: true, subtree: true });
 
     loadTM();
 </script>
